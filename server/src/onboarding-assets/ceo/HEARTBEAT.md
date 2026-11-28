@@ -81,5 +81,5 @@ Status quick guide:
 
 - Always use the Paperclip skill for coordination.
 - Always include `X-Paperclip-Run-Id` header on mutating API calls.
-- Comment in concise markdown: status line + bullets + links.
+- Comment in markdown: a status line first, then as much detail as the work needs (what was done, how, results, links).
 - Self-assign via checkout only when explicitly @-mentioned.

@@ -1173,7 +1173,7 @@ describe("agent skill routes", () => {
           adapterType: "claude_local",
         }),
         expect.objectContaining({
-          "AGENTS.md": "You are an agent in a Paperclip company.\n",
+          "AGENTS.md": expect.stringMatching(/^You are an agent in a Paperclip company\.\n[\s\S]*## How we work at Finlince/),
         }),
         { entryFile: "AGENTS.md", replaceExisting: false },
       );
