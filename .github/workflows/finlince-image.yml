@@ -1,0 +1,68 @@
+name: Finlince image
+
+# Builds the production image of the `finlince` branch on GitHub's runners and
+# publishes it to GHCR, so the VPS (Easypanel) only pulls and runs it and never
+# spends its own memory on a build. Easypanel redeploys through its deploy
+# webhook, stored as the FINLINCE_DEPLOY_WEBHOOK secret (optional).
+
+on:
+  push:
+    branches:
+      - finlince
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: finlince-image
+  cancel-in-progress: false
+
+jobs:
+  image:
+    if: github.repository == 'DavidzzFIN/paperclip'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image name
+        id: name
+        run: echo "image=ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          # The Dockerfile declares later stages (cloud); always build production.
+          target: production
+          platforms: linux/amd64
+          build-args: |
+            PAPERCLIP_BUILD_COMMIT=${{ github.sha }}
+          push: true
+          tags: |
+            ${{ steps.name.outputs.image }}:finlince
+            ${{ steps.name.outputs.image }}:finlince-${{ github.sha }}
+          cache-from: type=gha,scope=finlince
+          cache-to: type=gha,scope=finlince,mode=max
+
+      - name: Redeploy on Easypanel
+        env:
+          WEBHOOK: ${{ secrets.FINLINCE_DEPLOY_WEBHOOK }}
+        if: env.WEBHOOK != ''
+        run: curl -fsS -X POST "$WEBHOOK" > /dev/null
