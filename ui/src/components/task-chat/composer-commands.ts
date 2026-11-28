@@ -65,6 +65,14 @@ export function parseSwarmCommand(value: string): { request: string } | null {
   return command ? { request: command.argument } : null;
 }
 
+/**
+ * `/usage` shows the assignee's usage in the composer. It is handled entirely
+ * in the browser and is never sent to the agent as a message.
+ */
+export function parseUsageCommand(value: string): boolean {
+  return parseLeadingUserCommand(value.trim().replaceAll(" ", " "), ["usage"]) !== null;
+}
+
 /** A swarm runs on the agent's configured model; a per-message model or effort choice cannot apply. */
 export function swarmRunSettingsRefusal(settings: { model: string | null; effort: string | null; fast: boolean } | null | undefined): string | null {
   return settings && (settings.model || settings.effort || settings.fast)

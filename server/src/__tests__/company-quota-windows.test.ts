@@ -70,6 +70,37 @@ describe("connected account quotas", () => {
     ]);
   });
   afterEach(() => vi.useRealTimers());
+  it("keeps the last reading while the provider refuses reads, and does not ask again until it allows", async () => {
+    mocks.accounts.mockResolvedValue([account("limited-claude", "anthropic")]);
+    mocks.credential.mockResolvedValue("claude-token");
+    mocks.claude.mockResolvedValueOnce([{ label: "Current session", usedPercent: 40, resetsAt: null, valueLabel: null, detail: null }]);
+    const first = await fetchCompanyQuotaWindows(db, "company-rl", "user-rl");
+    expect(first[0]).toMatchObject({ ok: true });
+    expect(first[0].retryAt).toBeUndefined();
+
+    mocks.claude.mockRejectedValueOnce(new Error("anthropic usage api returned 429 (rate_limit_error); retry after 600s"));
+    revision += 1; // a new credential revision bypasses the 30 second cache
+    const before = Date.now();
+    const limited = await fetchCompanyQuotaWindows(db, "company-rl", "user-rl");
+    expect(limited[0]).toMatchObject({ ok: true, windows: [{ label: "Current session", usedPercent: 40 }], capturedAt: first[0].capturedAt });
+    const retryAt = Date.parse(limited[0].retryAt!);
+    expect(retryAt).toBeGreaterThanOrEqual(before + 600_000);
+    expect(retryAt).toBeLessThan(before + 610_000);
+
+    revision += 1;
+    const again = await fetchCompanyQuotaWindows(db, "company-rl", "user-rl");
+    expect(again[0]).toMatchObject({ ok: true, retryAt: limited[0].retryAt });
+    expect(mocks.claude).toHaveBeenCalledTimes(2);
+  });
+  it("reports a rate limit with its retry time when there is no earlier reading", async () => {
+    mocks.accounts.mockResolvedValue([account("never-read-claude", "anthropic")]);
+    mocks.credential.mockResolvedValue("claude-token");
+    mocks.claude.mockRejectedValueOnce(new Error("anthropic usage api returned 429"));
+    const [result] = await fetchCompanyQuotaWindows(db, "company-rl2", "user-rl2");
+    expect(result).toMatchObject({ ok: false, errorFamily: "rate_limited", windows: [] });
+    expect(result.error).toContain("limits how often");
+    expect(Date.parse(result.retryAt!)).toBeGreaterThan(Date.now() + 4 * 60_000);
+  });
   it("uses the selected account without invoking a local CLI or fallback login", async () => {
     mocks.accounts.mockResolvedValue([account("remote-codex")]);
     const result = await fetchCompanyQuotaWindows(db, "company-1", "user-1");

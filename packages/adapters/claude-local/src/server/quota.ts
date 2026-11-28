@@ -279,7 +279,15 @@ export async function fetchClaudeQuota(token: string, signal?: AbortSignal): Pro
       "anthropic-beta": "oauth-2025-04-20",
     },
   });
-  if (!resp.ok) throw new Error(`anthropic usage api returned ${resp.status}`);
+  if (!resp.ok) {
+    const retryAfter = resp.headers?.get("retry-after") ?? null;
+    let errorType: string | null = null;
+    try {
+      const failure = (await resp.json()) as { error?: { type?: unknown } };
+      if (typeof failure.error?.type === "string" && /^[a-z_]{1,64}$/.test(failure.error.type)) errorType = failure.error.type;
+    } catch { /* the body is not needed to report the status */ }
+    throw new Error(`anthropic usage api returned ${resp.status}${errorType ? ` (${errorType})` : ""}${retryAfter && /^\d{1,6}$/.test(retryAfter) ? `; retry after ${retryAfter}s` : ""}`);
+  }
   const body = (await resp.json()) as AnthropicUsageResponse;
   const windows: QuotaWindow[] = [];
 

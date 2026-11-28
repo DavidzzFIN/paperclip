@@ -28,5 +28,10 @@ export interface ProviderQuotaResult {
   errorFamily?: string | null;
   /** error message when ok is false */
   error?: string;
+  /**
+   * Set while the provider refuses further reads (HTTP 429): the time it allows
+   * the next one. With ok true, windows is the last successful reading from capturedAt.
+   */
+  retryAt?: string;
   windows: QuotaWindow[];
 }

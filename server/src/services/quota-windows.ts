@@ -12,6 +12,33 @@ import { trackIdleWork } from "./task-admission.js";
 
 const accountRequests = new Map<string, { expires: number; result: Promise<ProviderQuotaResult> }>();
 const publicError = "Subscription quota is currently unavailable. Check usage with your provider.";
+const rateLimitedError = "The provider limits how often subscription usage can be read. Paperclip will read it again later.";
+const DEFAULT_RATE_LIMIT_MS = 5 * 60_000;
+const MAX_RATE_LIMIT_MS = 6 * 60 * 60_000;
+/** Per user and connection: when the provider allows the next usage read. */
+const rateLimitedUntil = new Map<string, number>();
+/** Per user and connection: the last successful reading, shown while reads are refused. */
+const lastReadings = new Map<string, ProviderQuotaResult>();
+
+function boundedSet<V>(map: Map<string, V>, key: string, value: V) {
+  map.delete(key);
+  if (map.size >= 500) map.delete(map.keys().next().value!);
+  map.set(key, value);
+}
+
+/** The wait a 429 asked for, from the fetcher's "retry after Ns" note. */
+export function quotaRetryDelayMs(message: string): number | null {
+  if (!/\b429\b/.test(message)) return null;
+  const seconds = Number(message.match(/retry after (\d{1,6})s/)?.[1]);
+  return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds * 1000, MAX_RATE_LIMIT_MS) : DEFAULT_RATE_LIMIT_MS;
+}
+
+function rateLimitedResult(base: Omit<ProviderQuotaResult, "ok" | "windows">, connectionKey: string, until: number): ProviderQuotaResult {
+  const retryAt = new Date(until).toISOString();
+  const last = lastReadings.get(connectionKey);
+  if (last?.ok) return { ...base, ok: true, windows: last.windows, capturedAt: last.capturedAt, retryAt };
+  return { ...base, ok: false, windows: [], errorFamily: "rate_limited", error: rateLimitedError, retryAt };
+}
 
 /** Managed connections use their own credentials regardless of where agents run.
  * Never silently substitute the control-plane host's login for a remote account. */
@@ -49,6 +76,10 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
       return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
     }
     const key = `${userId}:${accountKey}`;
+    // A rate limit belongs to the provider account, so it outlives credential rotation.
+    const connectionKey = `${userId}:${row.connection.id}:${row.grant.id}`;
+    const limitedUntil = rateLimitedUntil.get(connectionKey) ?? 0;
+    if (limitedUntil > Date.now()) return rateLimitedResult(base, connectionKey, limitedUntil);
     let pending = accountRequests.get(key);
     if (!pending || pending.expires <= Date.now()) {
       const controller = new AbortController();
@@ -96,20 +127,31 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
           } else {
             windows = await fetchClaudeQuota(value, controller.signal);
           }
-          return { ...base, ok: true, windows, capturedAt: new Date().toISOString() };
+          const reading: ProviderQuotaResult = { ...base, ok: true, windows, capturedAt: new Date().toISOString() };
+          rateLimitedUntil.delete(connectionKey);
+          boundedSet(lastReadings, connectionKey, reading);
+          return reading;
         } catch (error) {
           const message = error instanceof Error ? error.message : "Quota unavailable";
+          const retryDelay = quotaRetryDelayMs(message);
+          if (retryDelay !== null) {
+            const until = Date.now() + retryDelay;
+            boundedSet(rateLimitedUntil, connectionKey, until);
+            logger.warn({ companyId, accountKey, provider: base.provider, retryAt: new Date(until).toISOString() }, "Connected account quota rate limited");
+            return rateLimitedResult(base, connectionKey, until);
+          }
           const missing = message === "credentials_unavailable";
           const invalid = message === "authentication_required" || (credentialResolved && /\b401\b|refresh_token_(?:reused|expired|invalidated)/i.test(message));
           const errorFamily = missing ? "credentials_unavailable" : invalid ? "authentication_required"
             : credentialResolved && /\b403\b/.test(message) ? "permission_denied" : "provider_unavailable";
-          logger.warn({ companyId, accountKey, provider: base.provider, authenticationFailed: invalid }, "Connected account quota unavailable");
+          logger.warn({ companyId, accountKey, provider: base.provider, authenticationFailed: invalid, errorFamily,
+            diagnostic: redactDiagnosticText(message).slice(0, 500) }, "Connected account quota unavailable");
           return { ...base, ok: false, windows: [], error: publicError,
             errorFamily };
         }
       })());
       const bounded: Promise<ProviderQuotaResult> = withQuotaTimeout(base.provider, result, () => controller.abort()).then(quota => {
-        const observation = { ...base, ...quota, ...(quota.ok ? {} : { error: publicError }) };
+        const observation = { ...base, ...quota, ...(quota.ok || quota.errorFamily === "rate_limited" ? {} : { error: publicError }) };
         if (observation.ok && observation.accountKey !== accountKey) {
           if (accountRequests.get(key)?.result === bounded) accountRequests.delete(key);
           if (accountRequests.size >= 500) accountRequests.delete(accountRequests.keys().next().value!);

@@ -74,7 +74,8 @@ import type { IssueAttachment, IssueWorkMode } from "@paperclipai/shared";
 import type { RunnerGoalCapability } from "@paperclipai/shared";
 import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS } from "@paperclipai/shared";
 import { useAntigravitySwarmSetting } from "@/hooks/useAntigravitySwarmSetting";
-import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
+import { parseRunnerGoalCommand, parseSwarmCommand, parseUsageCommand, planSubmission, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
+import { ComposerUsagePanel } from "./ComposerUsagePanel";
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
 import { TaskChatComposerTakeoverActionsContext } from "./TaskChatComposerTakeoverContext";
 
@@ -408,6 +409,8 @@ export function TaskChatComposer({
   const setRunSettings = creation ? creation.onRunSettingsChange : setLocalRunSettings;
   useEffect(() => setLocalRunSettings(null), [draftKey, currentAssigneeValue]);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [usageOpen, setUsageOpen] = useState(false);
+  useEffect(() => setUsageOpen(false), [draftKey]);
   const [attachments, setAttachmentState] = useState<ComposerAttachment[]>(
     () =>
       draftKey
@@ -640,6 +643,15 @@ export function TaskChatComposer({
     description: "Plan before acting. Nothing changes until you accept the plan.",
     aliases: ["plan", "planning"],
   };
+  const usageCommandOption: ActionCommandOption = {
+    id: "action:usage",
+    kind: "action",
+    command: "usage",
+    name: "Usage",
+    description: "Show this agent's tokens, cost and subscription limits. Not sent to the agent.",
+    aliases: ["usage", "cost", "quota", "limits"],
+  };
+  const usageAgentId = assigneeValue.startsWith("agent:") ? assigneeValue.slice("agent:".length) : null;
   const goalUnavailable = runnerGoalCapability?.availability !== "available";
   const goalCommandOption: ActionCommandOption = {
     id: "action:goal",
@@ -870,8 +882,21 @@ export function TaskChatComposer({
   }, [queuedEdit, takeoverVisible]);
 
   const canResetPausedConversation = conversationMode && !queuedEdit && body.trim() === "/new" && attachments.length === 0;
+  // `/usage` never leaves the browser, so it also works while the conversation is paused.
+  const usageCommandTyped = !creation && !queuedEdit && companyId != null && parseUsageCommand(body);
 
   async function submit() {
+    if (!creation && !queuedEdit && companyId && parseUsageCommand(bodyRef.current)) {
+      setActionError(null);
+      setUsageOpen(true);
+      bodyRef.current = "";
+      if (draftTimer.current) clearTimeout(draftTimer.current);
+      draftTimer.current = null;
+      if (draftKey) clearDraft(draftKey);
+      setBody("");
+      editorRef.current?.clear();
+      return;
+    }
     if (disabled || (pause && !canResetPausedConversation)) return;
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
@@ -1444,6 +1469,14 @@ export function TaskChatComposer({
               if (image) retryUpload(image);
             }}
           />
+          {usageOpen && companyId ? (
+            <ComposerUsagePanel
+              companyId={companyId}
+              agentId={usageAgentId}
+              agent={usageAgentId ? modelAgents?.get(usageAgentId) : undefined}
+              onClose={() => setUsageOpen(false)}
+            />
+          ) : null}
           <div data-testid="task-chat-composer-input">
             <MarkdownEditor
               ref={editorRef}
@@ -1460,9 +1493,10 @@ export function TaskChatComposer({
                 id: "action:new", kind: "action", command: "new", name: "New session",
                 description: "Start fresh context here, preserving conversation history.", aliases: ["new"],
                 disabled,
-              }] : creation ? (onWorkModeChange ? [planCommandOption] : [])
+              }, ...(queuedEdit || !companyId ? [] : [usageCommandOption])] : creation ? (onWorkModeChange ? [planCommandOption] : [])
                 // A queued edit keeps its exact text, so /plan cannot select Plan mode there.
-                : onWorkModeChange && !queuedEdit ? [planCommandOption, goalCommandOption] : [goalCommandOption]}
+                : onWorkModeChange && !queuedEdit ? [planCommandOption, goalCommandOption, ...(companyId ? [usageCommandOption] : [])]
+                : queuedEdit || !companyId ? [goalCommandOption] : [goalCommandOption, usageCommandOption]}
               onSubmit={() => void submit()}
               submitKey={submitKey}
               fileDropTarget="parent"
@@ -1699,6 +1733,7 @@ export function TaskChatComposer({
               disabled={
                 showStop
                   ? disabled || stopControl.stopping
+                  : usageCommandTyped ? false
                   : disabled ||
                     (Boolean(pause) && !canResetPausedConversation) ||
                     submitting ||

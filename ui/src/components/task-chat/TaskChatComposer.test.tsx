@@ -10,7 +10,8 @@ import {
   instanceExperimentalSettingsSchema,
 } from "@paperclipai/shared";
 import { parsePlanCommand, parseRunnerGoalCommand, TaskChatComposer } from "./TaskChatComposer";
-import { parseSwarmCommand, planSubmission, swarmRunSettingsRefusal } from "./composer-commands";
+import { parseSwarmCommand, parseUsageCommand, planSubmission, swarmRunSettingsRefusal } from "./composer-commands";
+import { costsApi } from "@/api/costs";
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -2001,6 +2002,74 @@ describe("TaskChatComposer", () => {
     await flushAsync();
 
     expect(editable().textContent).toBe(`[/deploy](${SLASH_HREF}) `);
+  });
+
+  describe("/usage command", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it("matches only a leading /usage", () => {
+      expect(parseUsageCommand("/usage")).toBe(true);
+      expect(parseUsageCommand("  /usage  ")).toBe(true);
+      expect(parseUsageCommand("/usage ")).toBe(true);
+      expect(parseUsageCommand("Please /usage")).toBe(false);
+      expect(parseUsageCommand("/usages")).toBe(false);
+      expect(parseUsageCommand("/Usage")).toBe(false);
+    });
+
+    it.each([false, true])("shows usage in the composer without sending a message (conversation=%s)", async (conversationMode) => {
+      const row = { agentId: "agent-1", agentName: "AGY", agentStatus: "idle", eventCount: 3, estimatedEventCount: 0, unpricedEventCount: 0,
+        costCents: 0, inputTokens: 12_000, cachedInputTokens: 3_000, outputTokens: 1_500, apiRunCount: 0, subscriptionRunCount: 3,
+        subscriptionCachedInputTokens: 3_000, subscriptionInputTokens: 12_000, subscriptionOutputTokens: 1_500 };
+      const byAgent = vi.spyOn(costsApi, "byAgent").mockResolvedValue([row]);
+      const quotaWindows = vi.spyOn(costsApi, "quotaWindows").mockResolvedValue([]);
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const agent = { id: "agent-1", name: "AGY", adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "antigravity" } } as unknown as Agent;
+      render(<QueryClientProvider client={client}>
+        <TaskChatComposer onAdd={onAdd} workMode="standard" conversationMode={conversationMode} companyId="company-1" draftKey="usage-draft"
+          currentAssigneeValue="agent:agent-1" modelAgents={new Map([["agent-1", agent]])} />
+      </QueryClientProvider>);
+      typeText("/usage");
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      await flushAsync();
+      expect(onAdd).not.toHaveBeenCalled();
+      expect(editable().textContent).toBe("");
+      const panel = container.querySelector('[data-testid="task-chat-composer-usage"]');
+      expect(panel?.textContent).toContain("Usage · AGY");
+      expect(panel?.textContent).toContain("16.5k tokens");
+      expect(panel?.textContent).toContain("Google Antigravity does not report subscription limits");
+      expect(byAgent).toHaveBeenCalledWith("company-1", expect.any(String), expect.any(String));
+      expect(quotaWindows).not.toHaveBeenCalled();
+    });
+    it("shows the 5-hour and weekly limits of a Claude agent, and when a rate-limited reading updates", async () => {
+      vi.spyOn(costsApi, "byAgent").mockResolvedValue([]);
+      const quotaWindows = vi.spyOn(costsApi, "quotaWindows").mockResolvedValue([{
+        provider: "anthropic", accountKey: "account", accountLabel: "My Claude subscription", ok: true,
+        capturedAt: new Date(Date.now() - 60_000).toISOString(), retryAt: new Date(Date.now() + 3_600_000).toISOString(),
+        windows: [
+          { label: "Current session", usedPercent: 42, resetsAt: null, valueLabel: null, detail: null },
+          { label: "Current week (all models)", usedPercent: 17.4, resetsAt: null, valueLabel: null, detail: null },
+        ],
+      }]);
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const agent = { id: "agent-1", name: "Claude", adapterType: "claude_local", adapterConfig: {} } as unknown as Agent;
+      render(<QueryClientProvider client={client}>
+        <TaskChatComposer onAdd={vi.fn()} workMode="standard" companyId="company-1" draftKey="usage-claude"
+          currentAssigneeValue="agent:agent-1" modelAgents={new Map([["agent-1", agent]])} />
+      </QueryClientProvider>);
+      typeText("/usage");
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      await flushAsync();
+      const panel = container.querySelector('[data-testid="task-chat-composer-usage"]');
+      expect(quotaWindows).toHaveBeenCalledWith("company-1");
+      expect(panel?.textContent).toContain("5-hour session");
+      expect(panel?.textContent).toContain("42% used");
+      expect(panel?.textContent).toContain("Weekly (all models)");
+      expect(panel?.textContent).toContain("17% used");
+      expect(panel?.textContent).toContain("Anthropic limits how often usage can be read; it updates after");
+    });
   });
 
   describe("/swarm command", () => {
