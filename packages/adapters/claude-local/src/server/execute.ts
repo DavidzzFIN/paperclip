@@ -1025,7 +1025,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       return { proc, parsedStream, parsed };
     };
 
-    const toAdapterResult = (
+    const toAdapterResultFromAttempt = (
       attempt: {
         proc: RunProcessResult;
         parsedStream: ReturnType<typeof parseClaudeStreamJson>;
@@ -1329,6 +1329,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           poisonedPreviousMessageId ||
           Boolean(opts.clearSessionOnMissingSession && !resolvedSessionId),
       };
+    };
+
+    // The subscription windows the CLI reported during this run travel with
+    // the result, so the server can show 5-hour and weekly usage without
+    // polling Anthropic's rate-limited usage endpoint.
+    const toAdapterResult: typeof toAdapterResultFromAttempt = (attempt, opts) => {
+      const result = toAdapterResultFromAttempt(attempt, opts);
+      const rateLimits = attempt.parsedStream.rateLimits;
+      return rateLimits ? { ...result, providerRateLimits: rateLimits as unknown as Record<string, unknown> } : result;
     };
 
     const minimumCliVersion = passesConfiguredModel && claudeCommandLooksLike(command, "claude")

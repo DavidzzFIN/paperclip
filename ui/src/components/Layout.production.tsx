@@ -40,6 +40,7 @@ import { RouteErrorBoundary } from "./RouteErrorBoundary";
 import { SidebarShell } from "./SidebarShell.production";
 import { SecondarySidebar } from "./SecondarySidebar.production";
 import { SidebarAccountMenu } from "./SidebarAccountMenu.production";
+import { SidebarUsageMeter } from "./SidebarUsageMeter";
 import { useDialogActions } from "../context/DialogContext";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
@@ -502,6 +503,7 @@ export function Layout() {
                   {hasSecondarySidebar ? secondarySidebar : <Sidebar />}
                 </div>
               </div>
+              <SidebarUsageMeter />
               <SidebarAccountMenu deploymentMode={health?.deploymentMode} />
             </div>
           ) : (
@@ -514,6 +516,7 @@ export function Layout() {
                 <div className="flex flex-1 min-h-0">
                   <Sidebar />
                 </div>
+                <SidebarUsageMeter />
                 <SidebarAccountMenu deploymentMode={health?.deploymentMode} />
               </>}
             </SidebarShell>

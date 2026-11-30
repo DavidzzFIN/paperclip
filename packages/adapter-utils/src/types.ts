@@ -150,6 +150,12 @@ export interface AdapterExecutionResult {
    */
   cacheAdjustedCostUsd?: number | null;
   resultJson?: Record<string, unknown> | null;
+  /**
+   * Latest subscription rate-limit snapshot the provider CLI reported during
+   * this run (schema `paperclip.provider.rate_limits.v1`). The server keeps it
+   * in the agent's runtime state; it never drives execution.
+   */
+  providerRateLimits?: Record<string, unknown> | null;
   runtimeServices?: AdapterRuntimeServiceReport[];
   /**
    * Each referenced (mentioned) project that failed to stage into the remote sandbox for this run,

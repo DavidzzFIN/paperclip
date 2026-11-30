@@ -66,6 +66,90 @@ export function claudeModelReceipts(modelUsage: unknown) {
   return receipts.every((part) => part !== null) ? receipts : undefined;
 }
 
+export interface ClaudeRateLimitSnapshot {
+  schema: "paperclip.provider.rate_limits.v1";
+  provider: "anthropic";
+  windows: Array<{
+    id: string;
+    label: string;
+    shortLabel: string;
+    windowMinutes: number;
+    usedPercent: number | null;
+    resetsAt: string | null;
+    status: "allowed" | "warning" | "rejected" | null;
+  }>;
+  credits: null;
+  limitReached: { windowId: string | null; reason: string; resetsAt: string | null } | null;
+  observedAt: string;
+}
+
+const CLAUDE_RATE_LIMIT_WINDOWS: Record<string, { label: string; shortLabel: string; minutes: number }> = {
+  five_hour: { label: "5-hour window", shortLabel: "5h", minutes: 300 },
+  seven_day: { label: "Weekly", shortLabel: "7d", minutes: 10080 },
+  seven_day_opus: { label: "Weekly (Opus)", shortLabel: "7d Opus", minutes: 10080 },
+  seven_day_sonnet: { label: "Weekly (Sonnet)", shortLabel: "7d Sonnet", minutes: 10080 },
+};
+
+function epochSecondsToIso(value: unknown): string | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? new Date(value * 1000).toISOString() : null;
+}
+
+function rateLimitStatus(value: unknown): "allowed" | "warning" | "rejected" | null {
+  if (value === "allowed" || value === "rejected") return value;
+  if (value === "allowed_warning" || value === "warning") return "warning";
+  return null;
+}
+
+/**
+ * Read the CLI's `rate_limit_event` (stream-json). Current CLIs report every
+ * subscription window under `unifiedWindows` with utilization 0..1; older ones
+ * report a single window per event. Windows merge into the previous snapshot.
+ */
+export function claudeRateLimitSnapshot(raw: unknown, previous: ClaudeRateLimitSnapshot | null = null): ClaudeRateLimitSnapshot | null {
+  const info = parseObject(raw);
+  if (Object.keys(info).length === 0) return previous;
+  const reported = new Map<string, { utilization: unknown; resetsAt: unknown; status: unknown }>();
+  const unified = parseObject(info.unifiedWindows);
+  for (const [id, value] of Object.entries(unified)) {
+    const window = parseObject(value);
+    reported.set(id, { utilization: window.utilization, resetsAt: window.resetsAt, status: window.status });
+  }
+  const single = asString(info.rateLimitType, "");
+  if (single && !reported.has(single)) {
+    reported.set(single, { utilization: info.utilization, resetsAt: info.resetsAt, status: info.status });
+  }
+  const windows = new Map((previous?.windows ?? []).map((window) => [window.id, window]));
+  for (const [id, entry] of reported) {
+    const known = CLAUDE_RATE_LIMIT_WINDOWS[id];
+    if (!known) continue;
+    const status = rateLimitStatus(entry.status);
+    const utilization = typeof entry.utilization === "number" && Number.isFinite(entry.utilization) ? entry.utilization : null;
+    const prior = windows.get(id);
+    windows.set(id, {
+      id,
+      label: known.label,
+      shortLabel: known.shortLabel,
+      windowMinutes: known.minutes,
+      usedPercent: utilization !== null
+        ? Math.min(100, Math.max(0, Math.round(utilization * 100)))
+        : status === "rejected" ? 100 : prior?.usedPercent ?? null,
+      resetsAt: epochSecondsToIso(entry.resetsAt) ?? prior?.resetsAt ?? null,
+      status: status ?? prior?.status ?? null,
+    });
+  }
+  if (windows.size === 0) return previous;
+  const ordered = [...windows.values()].sort((a, b) => a.windowMinutes - b.windowMinutes || a.id.localeCompare(b.id));
+  const rejected = ordered.find((window) => window.status === "rejected") ?? null;
+  return {
+    schema: "paperclip.provider.rate_limits.v1",
+    provider: "anthropic",
+    windows: ordered,
+    credits: null,
+    limitReached: rejected ? { windowId: rejected.id, reason: "rate_limit_reached", resetsAt: rejected.resetsAt } : null,
+    observedAt: new Date().toISOString(),
+  };
+}
+
 export function parseClaudeStreamJson(stdout: string) {
   return createClaudeStreamParser()(stdout);
 }
@@ -79,6 +163,7 @@ export function createClaudeStreamParser() {
   const messageUsage = new Map<string, UsageSummary>();
   let anonymousMessage = 0;
   const observedTotals = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
+  let rateLimits: ClaudeRateLimitSnapshot | null = null;
 
   return (stdout: string) => {
     for (const rawLine of stdout.split(/\r?\n/)) {
@@ -123,6 +208,11 @@ export function createClaudeStreamParser() {
         continue;
       }
 
+      if (type === "rate_limit_event") {
+        rateLimits = claudeRateLimitSnapshot(event.rate_limit_info, rateLimits);
+        continue;
+      }
+
       if (type === "result") {
         finalResult = event;
         sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
@@ -138,6 +228,7 @@ export function createClaudeStreamParser() {
         usageBasis: "per_run" as const,
         summary: assistantTexts.join("\n\n").trim(),
         resultJson: null as Record<string, unknown> | null,
+        rateLimits,
       };
     }
 
@@ -162,6 +253,7 @@ export function createClaudeStreamParser() {
       usageBasis: "per_run" as const,
       summary,
       resultJson: finalResult,
+      rateLimits,
     };
   };
 }

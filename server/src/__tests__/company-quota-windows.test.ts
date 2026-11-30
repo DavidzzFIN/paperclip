@@ -313,3 +313,25 @@ describe("connected account quotas", () => {
     );
   });
 });
+
+describe("quota windows from agent-reported Claude usage", () => {
+  it("maps run-reported windows to the usage panel labels and clears passed resets", async () => {
+    const { quotaWindowsFromAgentSnapshot } = await import("../services/quota-windows.js");
+    const now = Date.parse("2026-11-30T12:00:00.000Z");
+    const windows = quotaWindowsFromAgentSnapshot({
+      schema: "paperclip.provider.rate_limits.v1",
+      provider: "anthropic",
+      credits: null,
+      limitReached: null,
+      observedAt: "2026-11-30T11:55:00.000Z",
+      windows: [
+        { id: "five_hour", label: "5-hour window", shortLabel: "5h", windowMinutes: 300, usedPercent: 21, resetsAt: "2026-11-30T11:59:00.000Z", status: "allowed" },
+        { id: "seven_day", label: "Weekly", shortLabel: "7d", windowMinutes: 10080, usedPercent: 59, resetsAt: "2026-12-03T10:00:00.000Z", status: "allowed" },
+      ],
+    }, now);
+    expect(windows).toEqual([
+      { label: "Current session", usedPercent: 0, resetsAt: null, valueLabel: null, detail: null },
+      { label: "Current week (all models)", usedPercent: 59, resetsAt: "2026-12-03T10:00:00.000Z", valueLabel: null, detail: null },
+    ]);
+  });
+});

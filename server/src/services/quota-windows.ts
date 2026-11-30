@@ -1,10 +1,11 @@
-import type { ProviderQuotaResult } from "@paperclipai/shared";
+import type { ProviderQuotaResult, QuotaWindow } from "@paperclipai/shared";
+import { readProviderRateLimits, type ProviderRateLimitSnapshot } from "@paperclipai/shared";
 import { redactDiagnosticText } from "@paperclipai/adapter-utils";
 import { listServerAdapters } from "../adapters/registry.js";
 import { logger } from "../middleware/logger.js";
 import { createHash } from "node:crypto";
 import { eq, inArray, and } from "drizzle-orm";
-import { companySecrets, companySecretVersions, userSecretDefinitions, type Db } from "@paperclipai/db";
+import { agentRuntimeState, companySecrets, companySecretVersions, userSecretDefinitions, type Db } from "@paperclipai/db";
 import { fetchCodexQuota } from "@paperclipai/adapter-codex-local/server";
 import { fetchClaudeQuota } from "@paperclipai/adapter-claude-local/server";
 import { aiConnectionService } from "./ai-connections.js";
@@ -40,9 +41,80 @@ function rateLimitedResult(base: Omit<ProviderQuotaResult, "ok" | "windows">, co
   return { ...base, ok: false, windows: [], errorFamily: "rate_limited", error: rateLimitedError, retryAt };
 }
 
+/** A run-reported snapshot this recent makes a usage-endpoint read unnecessary. */
+const FRESH_AGENT_SNAPSHOT_MS = 15 * 60_000;
+const AGENT_WINDOW_LABELS: Record<string, string> = {
+  five_hour: "Current session",
+  seven_day: "Current week (all models)",
+  seven_day_sonnet: "Current week (Sonnet only)",
+  seven_day_opus: "Current week (Opus only)",
+};
+
+/** The newest Claude subscription snapshot any of the company's agents reported. */
+export async function latestCompanyClaudeRateLimits(db: Db, companyId: string): Promise<ProviderRateLimitSnapshot | null> {
+  const rows = await db.select({ stateJson: agentRuntimeState.stateJson }).from(agentRuntimeState)
+    .where(eq(agentRuntimeState.companyId, companyId));
+  let latest: ProviderRateLimitSnapshot | null = null;
+  for (const row of rows) {
+    const snapshot = readProviderRateLimits(row.stateJson as Record<string, unknown> | null);
+    if (snapshot?.provider !== "anthropic" || snapshot.windows.length === 0) continue;
+    if (!latest || Date.parse(snapshot.observedAt) > Date.parse(latest.observedAt)) latest = snapshot;
+  }
+  return latest;
+}
+
+/** Quota windows from a run-reported snapshot; a window whose reset passed reads as unused. */
+export function quotaWindowsFromAgentSnapshot(snapshot: ProviderRateLimitSnapshot, now = Date.now()): QuotaWindow[] {
+  return snapshot.windows.flatMap((window) => {
+    const label = AGENT_WINDOW_LABELS[window.id];
+    if (!label) return [];
+    const reset = window.resetsAt !== null && Date.parse(window.resetsAt) <= now;
+    return [{
+      label,
+      usedPercent: reset ? 0 : window.usedPercent === null ? null : Math.min(100, Math.round(window.usedPercent)),
+      resetsAt: reset ? null : window.resetsAt,
+      valueLabel: null,
+      detail: null,
+    }];
+  });
+}
+
+/**
+ * Subscription quota for the company. Claude windows come from what the
+ * company's agents last reported while running (the CLI's rate_limit_event),
+ * which costs no request. Anthropic's usage endpoint is read only when that
+ * report is stale or missing, because it rate-limits reads for hours.
+ * The run-reported snapshot is not tied to one account, so it is used only
+ * while the company has at most one Claude subscription connected.
+ */
+export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId: string): Promise<ProviderQuotaResult[]> {
+  const snapshot = await latestCompanyClaudeRateLimits(db, companyId).catch((error) => {
+    logger.warn({ err: error, companyId }, "Could not read the subscription usage agents reported");
+    return null;
+  });
+  const snapshotAgeMs = snapshot ? Date.now() - Date.parse(snapshot.observedAt) : Infinity;
+  const fromAgents = (base: Partial<ProviderQuotaResult>): ProviderQuotaResult => ({
+    provider: "anthropic", ...base, ok: true, errorFamily: undefined, error: undefined, retryAt: undefined,
+    source: "agent-runs", capturedAt: snapshot!.observedAt, windows: quotaWindowsFromAgentSnapshot(snapshot!),
+  });
+  const results = await fetchConnectedQuotaWindows(db, companyId, userId, {
+    skipClaudeRead: snapshotAgeMs < FRESH_AGENT_SNAPSHOT_MS,
+  });
+  if (!snapshot) return results;
+  const claude = results.filter((result) => result.provider === "anthropic");
+  if (claude.length > 1) return results;
+  if (claude.length === 0) return [fromAgents({}), ...results];
+  return results.map((result) => {
+    if (result.provider !== "anthropic") return result;
+    const capturedAt = result.ok && result.capturedAt ? Date.parse(result.capturedAt) : -Infinity;
+    return !result.ok || Date.parse(snapshot.observedAt) > capturedAt ? fromAgents(result) : result;
+  });
+}
+
 /** Managed connections use their own credentials regardless of where agents run.
  * Never silently substitute the control-plane host's login for a remote account. */
-export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId: string): Promise<ProviderQuotaResult[]> {
+async function fetchConnectedQuotaWindows(db: Db, companyId: string, userId: string,
+  options: { skipClaudeRead: boolean }): Promise<ProviderQuotaResult[]> {
   const service = aiConnectionService(db);
   const accounts = await service.quotaAccounts(companyId, userId);
   if (!accounts.length) {
@@ -74,6 +146,10 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
     });
     if (row.summary.status !== "connected" || definitionUnavailable) {
       return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
+    }
+    if (options.skipClaudeRead && base.provider === "anthropic") {
+      // The caller fills these windows from the agents' fresh report.
+      return { ...base, ok: false, errorFamily: "provider_unavailable", error: publicError, windows: [] };
     }
     const key = `${userId}:${accountKey}`;
     // A rate limit belongs to the provider account, so it outlives credential rotation.

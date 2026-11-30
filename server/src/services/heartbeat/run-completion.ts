@@ -55,6 +55,7 @@ import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { recordAgentProviderRateLimitSnapshot } from "../agent-provider-rate-limits.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
@@ -533,6 +534,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       previousDisplayId: runtimeForAdapter.sessionDisplayId,
       previousLegacySessionId: runtimeForAdapter.sessionId,
     });
+    if (adapterResult.providerRateLimits) {
+      // Account data the CLI observed; a failure to store it never affects the run.
+      await recordAgentProviderRateLimitSnapshot(db, { companyId: agent.companyId, agentId: agent.id }, adapterResult.providerRateLimits)
+        .catch((error) => logger.warn({ err: error, runId: run.id }, "Could not store the provider rate limits this run reported"));
+    }
     const rawUsage = normalizeUsageTotals(adapterResult.usage);
     const sessionUsageResolution = await resolveNormalizedUsageForSession({
       agentId: agent.id,

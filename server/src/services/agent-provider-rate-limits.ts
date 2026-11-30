@@ -4,8 +4,10 @@ import { agentRuntimeState, agents } from "@paperclipai/db";
 import {
   PROVIDER_RATE_LIMITS_STATE_KEY,
   mergeProviderRateLimitSnapshots,
+  parseProviderRateLimitSnapshot,
   providerRateLimitSnapshotFromNotice,
   readProviderRateLimits,
+  type ProviderRateLimitSnapshot,
 } from "@paperclipai/shared";
 import { publishLiveEvent } from "./live-events.js";
 
@@ -25,6 +27,29 @@ export async function recordAgentProviderRateLimits(
 ): Promise<boolean> {
   const next = providerRateLimitSnapshotFromNotice(event.eventType, event.payload);
   if (!next) return false;
+  return storeAgentProviderRateLimits(db, binding, next);
+}
+
+/**
+ * Keep the snapshot a CLI adapter returned with its run result (Claude's
+ * `rate_limit_event`). Untrusted input: anything that does not validate is
+ * ignored. Returns true when the stored snapshot changed.
+ */
+export async function recordAgentProviderRateLimitSnapshot(
+  db: Db,
+  binding: { companyId: string; agentId: string },
+  raw: unknown,
+): Promise<boolean> {
+  const next = parseProviderRateLimitSnapshot(raw);
+  if (!next) return false;
+  return storeAgentProviderRateLimits(db, binding, next);
+}
+
+async function storeAgentProviderRateLimits(
+  db: Db,
+  binding: { companyId: string; agentId: string },
+  next: ProviderRateLimitSnapshot,
+): Promise<boolean> {
   const changed = await db.transaction(async (tx) => {
     const agent = await tx
       .select({ adapterType: agents.adapterType })
