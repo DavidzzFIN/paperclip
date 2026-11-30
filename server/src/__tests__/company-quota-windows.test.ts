@@ -335,3 +335,23 @@ describe("quota windows from agent-reported Claude usage", () => {
     ]);
   });
 });
+
+describe("Claude usage reported per connection", () => {
+  it("keeps each connection's newest report apart from the overall newest", async () => {
+    const { companyClaudeRateLimits } = await import("../services/quota-windows.js");
+    const snap = (observedAt: string, used: number) => ({
+      schema: "paperclip.provider.rate_limits.v1", provider: "anthropic", credits: null, limitReached: null, observedAt,
+      windows: [{ id: "five_hour", label: "5-hour window", shortLabel: "5h", windowMinutes: 300, usedPercent: used, resetsAt: null, status: "allowed" }],
+    });
+    const rows = [
+      { stateJson: { providerRateLimits: snap("2026-11-30T10:00:00.000Z", 10), providerRateLimitsByConnection: { a: snap("2026-11-30T10:00:00.000Z", 10) } } },
+      { stateJson: { providerRateLimits: snap("2026-11-30T11:00:00.000Z", 70), providerRateLimitsByConnection: { b: snap("2026-11-30T11:00:00.000Z", 70) } } },
+      { stateJson: { providerRateLimitsByConnection: { a: snap("2026-11-30T09:00:00.000Z", 5) } } },
+    ];
+    const fakeDb = { select: () => ({ from: () => ({ where: async () => rows }) }) } as unknown as Db;
+    const reports = await companyClaudeRateLimits(fakeDb, "company");
+    expect(reports.latest?.windows[0]?.usedPercent).toBe(70);
+    expect(reports.byConnection.get("a")?.windows[0]?.usedPercent).toBe(10);
+    expect(reports.byConnection.get("b")?.windows[0]?.usedPercent).toBe(70);
+  });
+});

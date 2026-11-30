@@ -1343,7 +1343,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const toAdapterResult: typeof toAdapterResultFromAttempt = (attempt, opts) => {
       const result = toAdapterResultFromAttempt(attempt, opts);
       const rateLimits = attempt.parsedStream.rateLimits;
-      return rateLimits ? { ...result, providerRateLimits: rateLimits as unknown as Record<string, unknown> } : result;
+      if (!rateLimits) return result;
+      // The subscription the run used, so each connected account shows its own windows.
+      const connection = parseObject(context.aiConnection);
+      const connectionId = typeof connection.connectionId === "string" ? connection.connectionId : null;
+      return { ...result, providerRateLimits: { ...rateLimits, ...(connectionId ? { connectionId } : {}) } as unknown as Record<string, unknown> };
     };
 
     const minimumCliVersion = passesConfiguredModel && claudeCommandLooksLike(command, "claude")

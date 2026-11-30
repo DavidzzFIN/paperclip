@@ -1,5 +1,5 @@
 import type { ProviderQuotaResult, QuotaWindow } from "@paperclipai/shared";
-import { readProviderRateLimits, type ProviderRateLimitSnapshot } from "@paperclipai/shared";
+import { PROVIDER_RATE_LIMITS_STATE_KEY, readProviderRateLimits, type ProviderRateLimitSnapshot } from "@paperclipai/shared";
 import { redactDiagnosticText } from "@paperclipai/adapter-utils";
 import { listServerAdapters } from "../adapters/registry.js";
 import { logger } from "../middleware/logger.js";
@@ -11,6 +11,7 @@ import { fetchClaudeQuota } from "@paperclipai/adapter-claude-local/server";
 import { fetchGrokCliQuota, grokHomeHasUsableAuth, resolveManagedGrokHomeDir } from "@paperclipai/adapter-grok-local/server";
 import { aiConnectionService } from "./ai-connections.js";
 import { trackIdleWork } from "./task-admission.js";
+import { PROVIDER_RATE_LIMITS_BY_CONNECTION_KEY } from "./agent-provider-rate-limits.js";
 
 const accountRequests = new Map<string, { expires: number; result: Promise<ProviderQuotaResult> }>();
 const publicError = "Subscription quota is currently unavailable. Check usage with your provider.";
@@ -90,17 +91,33 @@ const AGENT_WINDOW_LABELS: Record<string, string> = {
   seven_day_opus: "Current week (Opus only)",
 };
 
-/** The newest Claude subscription snapshot any of the company's agents reported. */
-export async function latestCompanyClaudeRateLimits(db: Db, companyId: string): Promise<ProviderRateLimitSnapshot | null> {
+/**
+ * Claude subscription snapshots the company's agents reported: the newest one
+ * overall, and the newest per AI connection the runs used.
+ */
+export async function companyClaudeRateLimits(db: Db, companyId: string): Promise<{
+  latest: ProviderRateLimitSnapshot | null;
+  byConnection: Map<string, ProviderRateLimitSnapshot>;
+}> {
   const rows = await db.select({ stateJson: agentRuntimeState.stateJson }).from(agentRuntimeState)
     .where(eq(agentRuntimeState.companyId, companyId));
+  const newer = (a: ProviderRateLimitSnapshot | null | undefined, b: ProviderRateLimitSnapshot) =>
+    !a || Date.parse(b.observedAt) > Date.parse(a.observedAt) ? b : a;
   let latest: ProviderRateLimitSnapshot | null = null;
+  const byConnection = new Map<string, ProviderRateLimitSnapshot>();
   for (const row of rows) {
-    const snapshot = readProviderRateLimits(row.stateJson as Record<string, unknown> | null);
-    if (snapshot?.provider !== "anthropic" || snapshot.windows.length === 0) continue;
-    if (!latest || Date.parse(snapshot.observedAt) > Date.parse(latest.observedAt)) latest = snapshot;
+    const state = (row.stateJson ?? {}) as Record<string, unknown>;
+    const snapshot = readProviderRateLimits(state);
+    if (snapshot?.provider === "anthropic" && snapshot.windows.length > 0) latest = newer(latest, snapshot);
+    const map = state[PROVIDER_RATE_LIMITS_BY_CONNECTION_KEY];
+    if (!map || typeof map !== "object" || Array.isArray(map)) continue;
+    for (const [connectionId, value] of Object.entries(map as Record<string, unknown>)) {
+      const entry = readProviderRateLimits({ [PROVIDER_RATE_LIMITS_STATE_KEY]: value });
+      if (entry?.provider !== "anthropic" || entry.windows.length === 0) continue;
+      byConnection.set(connectionId, newer(byConnection.get(connectionId), entry)!);
+    }
   }
-  return latest;
+  return { latest, byConnection };
 }
 
 /** Quota windows from a run-reported snapshot; a window whose reset passed reads as unused. */
@@ -120,55 +137,38 @@ export function quotaWindowsFromAgentSnapshot(snapshot: ProviderRateLimitSnapsho
 }
 
 /**
- * Subscription quota for the company. Claude windows come from what the
- * company's agents last reported while running (the CLI's rate_limit_event),
- * which costs no request. Anthropic's usage endpoint is read only when that
- * report is stale or missing, because it rate-limits reads for hours.
- * The run-reported snapshot is not tied to one account: with several Claude
- * connections it replaces them, once, only while none has its own reading.
+ * Subscription quota for the company. Each Claude connection shows the windows
+ * its agents last reported while running on it (the CLI's rate_limit_event),
+ * which costs no request; Anthropic's usage endpoint is read only when that
+ * report is stale or missing, because it rate-limits reads for hours. Reports
+ * from before runs recorded their connection count only while one Claude
+ * connection exists, or none (the host's own login).
  */
 export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId: string): Promise<ProviderQuotaResult[]> {
-  const snapshot = await latestCompanyClaudeRateLimits(db, companyId).catch((error) => {
+  const reports = await companyClaudeRateLimits(db, companyId).catch((error) => {
     logger.warn({ err: error, companyId }, "Could not read the subscription usage agents reported");
-    return null;
-  });
-  const snapshotAgeMs = snapshot ? Date.now() - Date.parse(snapshot.observedAt) : Infinity;
-  const fromAgents = (base: Partial<ProviderQuotaResult>): ProviderQuotaResult => ({
-    provider: "anthropic", ...base, ok: true, errorFamily: undefined, error: undefined, retryAt: undefined,
-    source: "agent-runs", capturedAt: snapshot!.observedAt, windows: quotaWindowsFromAgentSnapshot(snapshot!),
+    return { latest: null, byConnection: new Map<string, ProviderRateLimitSnapshot>() };
   });
   const [connected, grok] = await Promise.all([
-    fetchConnectedQuotaWindows(db, companyId, userId, { skipClaudeRead: snapshotAgeMs < FRESH_AGENT_SNAPSHOT_MS }),
+    fetchConnectedQuotaWindows(db, companyId, userId, { claudeReports: reports.byConnection, legacyClaudeReport: reports.latest }),
     readCompanyGrokQuota(db, companyId),
   ]);
   const results = grok ? [...connected, grok] : connected;
-  if (!snapshot) return results;
-  const claude = results.filter((result) => result.provider === "anthropic");
-  if (claude.length === 0) return [fromAgents({}), ...results];
-  if (claude.length > 1) {
-    // Which connection a run used is not recorded, so with several Claude
-    // connections the agents' report is shown once, and only while none of
-    // them has a reading of its own.
-    if (claude.some((result) => result.ok)) return results;
-    let shown = false;
-    return results.flatMap((result) => {
-      if (result.provider !== "anthropic") return [result];
-      if (shown) return [];
-      shown = true;
-      return [fromAgents({ accountLabel: result.accountLabel, accountKey: result.accountKey })];
-    });
+  if (reports.latest && !results.some((result) => result.provider === "anthropic")) {
+    return [agentReportResult({ provider: "anthropic", accountKey: `agent-runs:${companyId}` }, reports.latest), ...results];
   }
-  return results.map((result) => {
-    if (result.provider !== "anthropic") return result;
-    const capturedAt = result.ok && result.capturedAt ? Date.parse(result.capturedAt) : -Infinity;
-    return !result.ok || Date.parse(snapshot.observedAt) > capturedAt ? fromAgents(result) : result;
-  });
+  return results;
+}
+
+function agentReportResult(base: Partial<ProviderQuotaResult> & { provider: string }, snapshot: ProviderRateLimitSnapshot): ProviderQuotaResult {
+  return { ...base, ok: true, errorFamily: undefined, error: undefined, retryAt: undefined,
+    source: "agent-runs", capturedAt: snapshot.observedAt, windows: quotaWindowsFromAgentSnapshot(snapshot) };
 }
 
 /** Managed connections use their own credentials regardless of where agents run.
  * Never silently substitute the control-plane host's login for a remote account. */
 async function fetchConnectedQuotaWindows(db: Db, companyId: string, userId: string,
-  options: { skipClaudeRead: boolean }): Promise<ProviderQuotaResult[]> {
+  options: { claudeReports: Map<string, ProviderRateLimitSnapshot>; legacyClaudeReport: ProviderRateLimitSnapshot | null }): Promise<ProviderQuotaResult[]> {
   const service = aiConnectionService(db);
   const accounts = await service.quotaAccounts(companyId, userId);
   if (!accounts.length) {
@@ -201,10 +201,8 @@ async function fetchConnectedQuotaWindows(db: Db, companyId: string, userId: str
     if (row.summary.status !== "connected" || definitionUnavailable) {
       return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
     }
-    if (options.skipClaudeRead && base.provider === "anthropic") {
-      // The caller fills these windows from the agents' fresh report.
-      return { ...base, ok: false, errorFamily: "provider_unavailable", error: publicError, windows: [] };
-    }
+    const report = base.provider === "anthropic" ? claudeReportFor(row.connection.id) : null;
+    if (report && Date.now() - Date.parse(report.observedAt) < FRESH_AGENT_SNAPSHOT_MS) return agentReportResult(base, report);
     const key = `${userId}:${accountKey}`;
     // A rate limit belongs to the provider account, so it outlives credential rotation.
     const connectionKey = `${userId}:${row.connection.id}:${row.grant.id}`;
@@ -295,12 +293,27 @@ async function fetchConnectedQuotaWindows(db: Db, companyId: string, userId: str
     }
     return pending.result;
   }
+  const claudeConnections = new Set(accounts.filter(row => row.summary.provider === "anthropic").map(row => row.connection.id));
+  function claudeReportFor(connectionId: string): ProviderRateLimitSnapshot | null {
+    return options.claudeReports.get(connectionId)
+      ?? (claudeConnections.size === 1 ? options.legacyClaudeReport : null);
+  }
+  // A stale report still beats no reading, or an older one, when the endpoint refuses.
+  async function readAccountOrReport(row: (typeof accounts)[number]): Promise<ProviderQuotaResult> {
+    const result = await readAccount(row);
+    const report = result.provider === "anthropic" ? claudeReportFor(row.connection.id) : null;
+    if (!report || result.source === "agent-runs") return result;
+    const capturedAt = result.ok && result.capturedAt ? Date.parse(result.capturedAt) : -Infinity;
+    return !result.ok || Date.parse(report.observedAt) > capturedAt
+      ? agentReportResult({ provider: result.provider, accountKey: result.accountKey, accountLabel: result.accountLabel }, report)
+      : result;
+  }
   const results: ProviderQuotaResult[] = new Array(accounts.length);
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(4, accounts.length) }, async () => {
     while (next < accounts.length) {
       const index = next++;
-      results[index] = await readAccount(accounts[index]);
+      results[index] = await readAccountOrReport(accounts[index]);
     }
   }));
   return results;

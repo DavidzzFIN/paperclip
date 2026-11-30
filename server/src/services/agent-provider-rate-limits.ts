@@ -42,13 +42,19 @@ export async function recordAgentProviderRateLimitSnapshot(
 ): Promise<boolean> {
   const next = parseProviderRateLimitSnapshot(raw);
   if (!next) return false;
-  return storeAgentProviderRateLimits(db, binding, next);
+  const connectionId = typeof (raw as Record<string, unknown>)?.connectionId === "string"
+    ? (raw as Record<string, string>).connectionId : null;
+  return storeAgentProviderRateLimits(db, binding, next, connectionId);
 }
+
+/** Snapshots per AI connection the agent ran on, keyed by connection id. */
+export const PROVIDER_RATE_LIMITS_BY_CONNECTION_KEY = "providerRateLimitsByConnection";
 
 async function storeAgentProviderRateLimits(
   db: Db,
   binding: { companyId: string; agentId: string },
   next: ProviderRateLimitSnapshot,
+  connectionId: string | null = null,
 ): Promise<boolean> {
   const changed = await db.transaction(async (tx) => {
     const agent = await tx
@@ -71,8 +77,17 @@ async function storeAgentProviderRateLimits(
     if (!existing) return false;
     const stored = readProviderRateLimits(existing.stateJson);
     const merged = mergeProviderRateLimitSnapshots(stored, next);
-    if (stored && JSON.stringify(stored) === JSON.stringify(merged)) return false;
-    const patch = JSON.stringify({ [PROVIDER_RATE_LIMITS_STATE_KEY]: merged });
+    if (stored && !connectionId && JSON.stringify(stored) === JSON.stringify(merged)) return false;
+    const byConnection = connectionId && /^[\w-]{1,128}$/.test(connectionId) ? (() => {
+      const stored = (existing.stateJson as Record<string, unknown> | null)?.[PROVIDER_RATE_LIMITS_BY_CONNECTION_KEY];
+      const map = stored && typeof stored === "object" && !Array.isArray(stored) ? { ...(stored as Record<string, unknown>) } : {};
+      const prior = readProviderRateLimits({ [PROVIDER_RATE_LIMITS_STATE_KEY]: map[connectionId] });
+      map[connectionId] = mergeProviderRateLimitSnapshots(prior, next);
+      const keys = Object.keys(map);
+      for (const key of keys.slice(0, Math.max(0, keys.length - 8))) delete map[key];
+      return map;
+    })() : null;
+    const patch = JSON.stringify({ [PROVIDER_RATE_LIMITS_STATE_KEY]: merged, ...(byConnection ? { [PROVIDER_RATE_LIMITS_BY_CONNECTION_KEY]: byConnection } : {}) });
     await tx
       .update(agentRuntimeState)
       .set({ stateJson: sql`coalesce(${agentRuntimeState.stateJson}, '{}'::jsonb) || ${patch}::jsonb` })
@@ -92,5 +107,9 @@ async function storeAgentProviderRateLimits(
 /** Runtime state keys that describe the provider account, not the session. */
 export function preservedAccountRuntimeState(stateJson: Record<string, unknown> | null | undefined): Record<string, unknown> {
   const snapshot = stateJson?.[PROVIDER_RATE_LIMITS_STATE_KEY];
-  return snapshot === undefined ? {} : { [PROVIDER_RATE_LIMITS_STATE_KEY]: snapshot };
+  const byConnection = stateJson?.[PROVIDER_RATE_LIMITS_BY_CONNECTION_KEY];
+  return {
+    ...(snapshot === undefined ? {} : { [PROVIDER_RATE_LIMITS_STATE_KEY]: snapshot }),
+    ...(byConnection === undefined ? {} : { [PROVIDER_RATE_LIMITS_BY_CONNECTION_KEY]: byConnection }),
+  };
 }
