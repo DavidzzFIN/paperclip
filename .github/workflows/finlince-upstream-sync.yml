@@ -1,0 +1,96 @@
+name: Finlince upstream sync
+
+# Every 3 days, checks whether paperclipai/paperclip master has commits that
+# the finlince branch does not have yet. If so, it keeps one open pull request
+# from upstream master into finlince and comments on it with the new commits
+# and whether they conflict with our own changes. Nothing is merged
+# automatically: David merges the PR on GitHub, which pushes to finlince and
+# triggers the Finlince image build.
+#
+# The PR head is upstream's own branch (paperclipai:master), so this job never
+# pushes upstream commits itself. GITHUB_TOKEN cannot push changes to workflow
+# files, and upstream changes them often.
+
+on:
+  schedule:
+    - cron: "0 7 */3 * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: finlince-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'DavidzzFIN/paperclip'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      BASE: finlince
+      UPSTREAM_REPO: paperclipai/paperclip
+      UPSTREAM_BRANCH: master
+    steps:
+      - name: Checkout finlince
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: finlince
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+
+      - name: Compare and report
+        run: |
+          set -euo pipefail
+          upstream_ref="upstream/${UPSTREAM_BRANCH}"
+          count=$(git rev-list --count "HEAD..${upstream_ref}")
+          if [ "$count" = "0" ]; then
+            echo "finlince already contains ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}."
+            exit 0
+          fi
+
+          if git merge-tree --write-tree --name-only HEAD "$upstream_ref" > merge-tree.txt; then
+            status="✅ Se fusiona sin conflictos con nuestros cambios."
+          else
+            files=$(sed -n '2,/^$/p' merge-tree.txt | sed '/^$/d' | sed 's/^/- `/; s/$/`/')
+            status=$(printf '⚠️ **Hay conflictos** con nuestros cambios. Pide a Claude que sincronice a mano. Archivos:\n%s' "$files")
+          fi
+
+          commits=$(git log --no-merges --format='- %s (%h)' "HEAD..${upstream_ref}" | head -60)
+          {
+            echo "**${count} commits nuevos** en \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` que aún no están en \`${BASE}\`."
+            echo
+            echo "$status"
+            echo
+            echo "<details><summary>Commits</summary>"
+            echo
+            echo "$commits"
+            echo
+            echo "</details>"
+            echo
+            echo "Al fusionar este PR se construye la imagen nueva; luego pulsa Deploy en Easypanel."
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+          owner="${UPSTREAM_REPO%%/*}"
+          pr=$(gh pr list --repo "$REPO" --base "$BASE" --state open --limit 100 \
+            --json number,headRefName,headRepositoryOwner \
+            --jq ".[] | select(.headRepositoryOwner.login == \"${owner}\" and .headRefName == \"${UPSTREAM_BRANCH}\") | .number" | head -1)
+
+          if [ -z "$pr" ]; then
+            gh pr create --repo "$REPO" --base "$BASE" --head "${owner}:${UPSTREAM_BRANCH}" \
+              --title "Sincronizar con ${UPSTREAM_REPO}" --body-file report.md
+          else
+            gh pr edit "$pr" --repo "$REPO" --body-file report.md
+            gh pr comment "$pr" --repo "$REPO" --body-file report.md
+          fi
