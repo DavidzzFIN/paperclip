@@ -124,8 +124,8 @@ export function quotaWindowsFromAgentSnapshot(snapshot: ProviderRateLimitSnapsho
  * company's agents last reported while running (the CLI's rate_limit_event),
  * which costs no request. Anthropic's usage endpoint is read only when that
  * report is stale or missing, because it rate-limits reads for hours.
- * The run-reported snapshot is not tied to one account, so it is used only
- * while the company has at most one Claude subscription connected.
+ * The run-reported snapshot is not tied to one account: with several Claude
+ * connections it replaces them, once, only while none has its own reading.
  */
 export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId: string): Promise<ProviderQuotaResult[]> {
   const snapshot = await latestCompanyClaudeRateLimits(db, companyId).catch((error) => {
@@ -144,8 +144,20 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
   const results = grok ? [...connected, grok] : connected;
   if (!snapshot) return results;
   const claude = results.filter((result) => result.provider === "anthropic");
-  if (claude.length > 1) return results;
   if (claude.length === 0) return [fromAgents({}), ...results];
+  if (claude.length > 1) {
+    // Which connection a run used is not recorded, so with several Claude
+    // connections the agents' report is shown once, and only while none of
+    // them has a reading of its own.
+    if (claude.some((result) => result.ok)) return results;
+    let shown = false;
+    return results.flatMap((result) => {
+      if (result.provider !== "anthropic") return [result];
+      if (shown) return [];
+      shown = true;
+      return [fromAgents({ accountLabel: result.accountLabel, accountKey: result.accountKey })];
+    });
+  }
   return results.map((result) => {
     if (result.provider !== "anthropic") return result;
     const capturedAt = result.ok && result.capturedAt ? Date.parse(result.capturedAt) : -Infinity;
