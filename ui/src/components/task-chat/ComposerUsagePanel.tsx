@@ -7,9 +7,10 @@ import { queryKeys } from "@/lib/queryKeys";
 import { formatCents, formatTokens } from "@/lib/utils";
 
 /** The subscription provider whose quota windows the server can report for this agent, if any. */
-export function usageQuotaProvider(agent: Pick<Agent, "adapterType" | "adapterConfig"> | null | undefined): "anthropic" | "openai" | null {
+export function usageQuotaProvider(agent: Pick<Agent, "adapterType" | "adapterConfig"> | null | undefined): "anthropic" | "openai" | "xai" | null {
   if (!agent) return null;
   if (agent.adapterType === "claude_local") return "anthropic";
+  if (agent.adapterType === "grok_local") return "xai";
   if (agent.adapterType === "codex_local") return "openai";
   const config = agent.adapterConfig !== null && typeof agent.adapterConfig === "object" && !Array.isArray(agent.adapterConfig)
     ? agent.adapterConfig as Record<string, unknown> : {};
@@ -125,7 +126,7 @@ export function ComposerUsagePanel({ companyId, agentId, agent, onClose }: {
     staleTime: 30_000,
   });
   const quotaResults = (quota.data ?? []).filter(result => result.provider === quotaProvider);
-  const providerName = quotaProvider === "openai" ? "OpenAI" : "Anthropic";
+  const providerName = quotaProvider === "openai" ? "OpenAI" : quotaProvider === "xai" ? "xAI" : "Anthropic";
   const error = today.error ?? month.error;
 
   return (

@@ -5,9 +5,10 @@ import { listServerAdapters } from "../adapters/registry.js";
 import { logger } from "../middleware/logger.js";
 import { createHash } from "node:crypto";
 import { eq, inArray, and } from "drizzle-orm";
-import { agentRuntimeState, companySecrets, companySecretVersions, userSecretDefinitions, type Db } from "@paperclipai/db";
+import { agentRuntimeState, agents, companySecrets, companySecretVersions, userSecretDefinitions, type Db } from "@paperclipai/db";
 import { fetchCodexQuota } from "@paperclipai/adapter-codex-local/server";
 import { fetchClaudeQuota } from "@paperclipai/adapter-claude-local/server";
+import { fetchGrokCliQuota, grokHomeHasUsableAuth, resolveManagedGrokHomeDir } from "@paperclipai/adapter-grok-local/server";
 import { aiConnectionService } from "./ai-connections.js";
 import { trackIdleWork } from "./task-admission.js";
 
@@ -39,6 +40,45 @@ function rateLimitedResult(base: Omit<ProviderQuotaResult, "ok" | "windows">, co
   const last = lastReadings.get(connectionKey);
   if (last?.ok) return { ...base, ok: true, windows: last.windows, capturedAt: last.capturedAt, retryAt };
   return { ...base, ok: false, windows: [], errorFamily: "rate_limited", error: rateLimitedError, retryAt };
+}
+
+const GROK_QUOTA_TTL_MS = 10 * 60_000;
+const GROK_QUOTA_FAILURE_TTL_MS = 30 * 60_000;
+/** Per company: the last Grok plan reading (or failure) and when to read again. */
+const grokReadings = new Map<string, { expires: number; result: Promise<ProviderQuotaResult | null> }>();
+
+/**
+ * Grok's plan allowance, read from its TUI on this host with the login the
+ * company's Grok agents use (the company Grok home when it holds a sign-in,
+ * otherwise the server user's). Only for companies with a Grok agent; a read
+ * opens the TUI for a few seconds, so readings are cached.
+ */
+async function readCompanyGrokQuota(db: Db, companyId: string): Promise<ProviderQuotaResult | null> {
+  const cached = grokReadings.get(companyId);
+  if (cached && cached.expires > Date.now()) return cached.result;
+  const result = (async (): Promise<ProviderQuotaResult | null> => {
+    const grokAgents = await db.select({ id: agents.id }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.adapterType, "grok_local"))).limit(1);
+    if (grokAgents.length === 0) return null;
+    const companyHome = resolveManagedGrokHomeDir(process.env, companyId);
+    const grokHome = await grokHomeHasUsableAuth(companyHome) ? companyHome : null;
+    try {
+      const windows = await fetchGrokCliQuota({ grokHome });
+      const plan = windows.map(window => /\(([^)]+)\)/.exec(window.label)?.[1]).find(Boolean);
+      return { provider: "xai", accountKey: `grok:${companyId}`, accountLabel: plan ? `Grok (${plan})` : "Grok",
+        source: "grok-cli", ok: true, capturedAt: new Date().toISOString(), windows };
+    } catch (error) {
+      logger.warn({ companyId, diagnostic: redactDiagnosticText(error instanceof Error ? error.message : String(error)).slice(0, 200) },
+        "Grok plan usage unavailable");
+      boundedSet(grokReadings, companyId, { expires: Date.now() + GROK_QUOTA_FAILURE_TTL_MS, result: Promise.resolve(null) });
+      return null;
+    }
+  })().catch((error) => {
+    logger.warn({ err: error, companyId }, "Could not read Grok plan usage");
+    return null;
+  });
+  boundedSet(grokReadings, companyId, { expires: Date.now() + GROK_QUOTA_TTL_MS, result });
+  return result;
 }
 
 /** A run-reported snapshot this recent makes a usage-endpoint read unnecessary. */
@@ -97,9 +137,11 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
     provider: "anthropic", ...base, ok: true, errorFamily: undefined, error: undefined, retryAt: undefined,
     source: "agent-runs", capturedAt: snapshot!.observedAt, windows: quotaWindowsFromAgentSnapshot(snapshot!),
   });
-  const results = await fetchConnectedQuotaWindows(db, companyId, userId, {
-    skipClaudeRead: snapshotAgeMs < FRESH_AGENT_SNAPSHOT_MS,
-  });
+  const [connected, grok] = await Promise.all([
+    fetchConnectedQuotaWindows(db, companyId, userId, { skipClaudeRead: snapshotAgeMs < FRESH_AGENT_SNAPSHOT_MS }),
+    readCompanyGrokQuota(db, companyId),
+  ]);
+  const results = grok ? [...connected, grok] : connected;
   if (!snapshot) return results;
   const claude = results.filter((result) => result.provider === "anthropic");
   if (claude.length > 1) return results;

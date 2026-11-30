@@ -5,7 +5,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { useCompany } from "../context/CompanyContext";
 
-const PROVIDER_NAMES: Record<string, string> = { anthropic: "Claude", openai: "Codex" };
+const PROVIDER_NAMES: Record<string, string> = { anthropic: "Claude", openai: "Codex", xai: "Grok" };
 
 function isModelSpecific(label: string) {
   return /sonnet|opus|spark|extra|credit/i.test(label);
@@ -53,7 +53,7 @@ function ProviderUsage({ result, showName }: { result: ProviderQuotaResult; show
   const name = PROVIDER_NAMES[result.provider] ?? result.provider;
   return (
     <div className="space-y-1">
-      {showName ? <div className="truncate text-[11px] font-medium text-muted-foreground">{result.accountLabel ?? name}</div> : null}
+      {showName ? <div className="truncate text-[11px] font-medium text-muted-foreground">{result.provider === "anthropic" ? name : result.accountLabel ?? name}</div> : null}
       <div className="flex gap-3">
         {session ? <UsageBar label="5h" window={session} /> : null}
         {week ? <UsageBar label="Week" window={week} /> : null}
